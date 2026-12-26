@@ -1,53 +1,115 @@
 ﻿// Fill out your copyright notice in the Description page of Project Settings.
 
-
 #include "InputTipsSubsystem.h"
 
+#include "Engine/LocalPlayer.h"
 #include "EnhancedActionKeyMapping.h"
 #include "EnhancedInputSubsystems.h"
+#include "Internationalization/Internationalization.h"
 #include "PlayerMappableKeySettings.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 void UInputTipsSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
 	Collection.InitializeDependency<UEnhancedInputLocalPlayerSubsystem>();
-	
+
 	EnhancedInputSubsystem = GetLocalPlayer()->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>();
 	if (EnhancedInputSubsystem)
 	{
+		EnhancedInputSubsystem->ControlMappingsRebuiltDelegate.AddUniqueDynamic(this, &UInputTipsSubsystem::RebuildFastQueryMap);
+		FInternationalization::Get().OnCultureChanged().AddUObject(this, &UInputTipsSubsystem::RebuildFastQueryMap);
 		RebuildFastQueryMap();
-		EnhancedInputSubsystem->ControlMappingsRebuiltDelegate.AddDynamic(this, &UInputTipsSubsystem::RebuildFastQueryMap);
 	}
 }
 
 void UInputTipsSubsystem::Deinitialize()
 {
-	FastQueryMap.Empty();
-	// 修复：子系统关闭时解除绑定并释放当前显示的提示资产。
+	if (FInternationalization::IsAvailable())
+	{
+		FInternationalization::Get().OnCultureChanged().RemoveAll(this);
+	}
 	if (EnhancedInputSubsystem)
 	{
 		EnhancedInputSubsystem->ControlMappingsRebuiltDelegate.RemoveDynamic(this, &UInputTipsSubsystem::RebuildFastQueryMap);
 	}
+	FastQueryMap.Empty();
+	CachedMappings.Empty();
+	ReferencedTags.Reset();
 	DisplayingInputTipsDataAssets.Empty();
 	DisplayingInputTips.Empty();
+	OnDisplayKeysAddedEvent.Clear();
+	OnDisplayKeysRemovedEvent.Clear();
+	OnInputTipsChangedEvent.Clear();
 
 	EnhancedInputSubsystem = nullptr;
 	Super::Deinitialize();
 }
 
+void UInputTipsSubsystem::PlayerControllerChanged(APlayerController* NewPlayerController)
+{
+	Super::PlayerControllerChanged(NewPlayerController);
+	RebuildFastQueryMap();
+}
+
 void UInputTipsSubsystem::RebuildFastQueryMap()
 {
-	if (!EnhancedInputSubsystem) return;
-
-	auto Mappings = EnhancedInputSubsystem->GetAllPlayerMappableActionKeyMappings();
-	FastQueryMap.Empty();
-	for (int i = 0; i < Mappings.Num(); ++i)
+	TRACE_CPUPROFILER_EVENT_SCOPE(InputTips_RebuildMappings);
+	FastQueryMap.Reset();
+	CachedMappings.Reset();
+	if (EnhancedInputSubsystem)
 	{
-		// 修复：跳过没有玩家映射设置的动作。
-		if (const auto Settings = Mappings[i].GetPlayerMappableKeySettings())
+		const auto Mappings = EnhancedInputSubsystem->GetAllPlayerMappableActionKeyMappings();
+		FastQueryMap.Reserve(Mappings.Num());
+		CachedMappings.SetNum(Mappings.Num());
+		for (int32 Index = 0; Index < Mappings.Num(); ++Index)
 		{
-			FastQueryMap.Add(Settings->Name, i);
+			const auto& Mapping = Mappings[Index];
+			if (const auto* Settings = Mapping.GetPlayerMappableKeySettings())
+			{
+				// Keep the existing last-mapping-wins policy for duplicate names.
+				FastQueryMap.Add(Settings->Name, Index);
+				CachedMappings[Index] = {Mapping.Key.GetDisplayName(false), Settings->DisplayName};
+			}
 		}
+	}
+	// An empty snapshot must also clear the old labels in the HUD.
+	OnInputTipsChangedEvent.Broadcast();
+}
+
+const UInputTipsSubsystem::FCachedMapping* UInputTipsSubsystem::FindMapping(FName KeyName) const
+{
+	const int32* Index = FastQueryMap.Find(KeyName);
+	return Index && CachedMappings.IsValidIndex(*Index) ? &CachedMappings[*Index] : nullptr;
+}
+
+void UInputTipsSubsystem::RebuildReferencedTags()
+{
+	ReferencedTags.Reset();
+	for (const auto& Pair : DisplayingInputTips)
+	{
+		for (const auto& Tip : Pair.Value.TipsTagQuery)
+		{
+			for (const FGameplayTag& Tag : Tip.Query.GetGameplayTagArray())
+			{
+				ReferencedTags.AddTag(Tag);
+			}
+		}
+	}
+}
+
+void UInputTipsSubsystem::RefreshInputTips()
+{
+	RebuildReferencedTags();
+	OnInputTipsChangedEvent.Broadcast();
+}
+
+void UInputTipsSubsystem::NotifyInputTipTagChanged(FGameplayTag ChangedTag)
+{
+	// A child tag also affects queries against its parents.
+	if (ChangedTag.MatchesAny(ReferencedTags))
+	{
+		OnInputTipsChangedEvent.Broadcast();
 	}
 }
 
@@ -57,19 +119,21 @@ void UInputTipsSubsystem::AddInputTipsDataAsset(UInputTipsDataAsset* InputTipsDa
 	{
 		return;
 	}
-	
+
 	DisplayingInputTipsDataAssets.Add(InputTipsDataAsset);
 	TArray<FName> NewKeyNames;
-	for (const auto InputTip : InputTipsDataAsset->DisplayInputTips)
+	for (const auto& InputTip : InputTipsDataAsset->DisplayInputTips)
 	{
 		bool bIsNew;
-		AddInputTips(InputTipsDataAsset->IdentityName, InputTip.Key, InputTip.Value, bIsNew);
+		AppendInputTips(InputTipsDataAsset->IdentityName, InputTip.Key, InputTip.Value, bIsNew);
 		if (bIsNew)
 		{
 			NewKeyNames.Add(InputTip.Key);
 		}
 	}
 	OnDisplayKeysAddedEvent.Broadcast(NewKeyNames);
+	// Existing keys can acquire new rules without adding a widget.
+	RefreshInputTips();
 }
 
 void UInputTipsSubsystem::RemoveInputTipsDataAsset(UInputTipsDataAsset* InputTipsDataAsset)
@@ -78,7 +142,7 @@ void UInputTipsSubsystem::RemoveInputTipsDataAsset(UInputTipsDataAsset* InputTip
 	{
 		return;
 	}
-	
+
 	DisplayingInputTipsDataAssets.Remove(InputTipsDataAsset);
 	RemoveInputTipsByName(InputTipsDataAsset->IdentityName);
 }
@@ -87,20 +151,28 @@ void UInputTipsSubsystem::AddSingleInputTips(const FName IdentityName, const FNa
 	const FTagInputTipsArray& InTipsQuery)
 {
 	bool bIsNew;
-	AddInputTips(IdentityName, KeyName, InTipsQuery, bIsNew);
+	AppendInputTips(IdentityName, KeyName, InTipsQuery, bIsNew);
 	if (bIsNew)
 	{
 		OnDisplayKeysAddedEvent.Broadcast({KeyName});
+	}
+	if (bIsNew || (IdentityName.IsValid() && KeyName.IsValid() && !InTipsQuery.TipsTagQuery.IsEmpty()))
+	{
+		RefreshInputTips();
 	}
 }
 
 void UInputTipsSubsystem::RemoveInputTipsByName(const FName IdentityName)
 {
 	TArray<FName> RemovedKeyNames;
-	RemoveInputTips(IdentityName, RemovedKeyNames);
+	const bool bChanged = EraseInputTips(IdentityName, RemovedKeyNames);
 	if (!RemovedKeyNames.IsEmpty())
 	{
 		OnDisplayKeysRemovedEvent.Broadcast(RemovedKeyNames);
+	}
+	if (bChanged)
+	{
+		RefreshInputTips();
 	}
 }
 
@@ -113,108 +185,110 @@ void UInputTipsSubsystem::SetKeyAutoClear(const FName KeyName, const bool bAutoC
 }
 
 void UInputTipsSubsystem::AddInputTips(const FName& IdentityName, const FName& KeyName,
-                                       const FTagInputTipsArray& InTipsQuery, bool& bIsNew)
+	const FTagInputTipsArray& InTipsQuery, bool& bIsNew)
+{
+	AppendInputTips(IdentityName, KeyName, InTipsQuery, bIsNew);
+	RefreshInputTips();
+}
+
+void UInputTipsSubsystem::AppendInputTips(FName IdentityName, FName KeyName,
+	const FTagInputTipsArray& InTipsQuery, bool& bIsNew)
 {
 	bIsNew = false;
 	if (!IdentityName.IsValid() || !KeyName.IsValid())
 	{
 		return;
 	}
-	
-	if (const auto FoundTips = DisplayingInputTips.Find(KeyName))
+
+	auto Copy = InTipsQuery.TipsTagQuery;
+	for (auto& Tip : Copy)
 	{
-		auto Copy = InTipsQuery.TipsTagQuery;
-		for (auto& Tip : Copy)
-		{
-			Tip.IdentityName = IdentityName;
-		}
-		FoundTips->TipsTagQuery.Append(Copy);
+		Tip.IdentityName = IdentityName;
+	}
+	if (auto* FoundTips = DisplayingInputTips.Find(KeyName))
+	{
+		FoundTips->TipsTagQuery.Append(MoveTemp(Copy));
 	}
 	else
 	{
-		auto Copy = InTipsQuery.TipsTagQuery;
-		for (auto& Tip : Copy)
-		{
-			Tip.IdentityName = IdentityName;
-		}
-		DisplayingInputTips.Add(KeyName, FTagInputTipsArray(InTipsQuery.bAutoClear, Copy));
+		DisplayingInputTips.Add(KeyName, FTagInputTipsArray(InTipsQuery.bAutoClear, MoveTemp(Copy)));
 		bIsNew = true;
 	}
 }
 
 void UInputTipsSubsystem::RemoveInputTips(const FName& IdentityName, TArray<FName>& EmptyTips)
 {
-	EmptyTips.Empty();
-	
+	if (EraseInputTips(IdentityName, EmptyTips))
+	{
+		RefreshInputTips();
+	}
+}
+
+bool UInputTipsSubsystem::EraseInputTips(FName IdentityName, TArray<FName>& EmptyTips)
+{
+	EmptyTips.Reset();
+	bool bChanged = false;
 	for (auto& Tip : DisplayingInputTips)
 	{
-		Tip.Value.TipsTagQuery.RemoveAll([IdentityName](const FTagInputTips& InTips)
+		const int32 Removed = Tip.Value.TipsTagQuery.RemoveAll([IdentityName](const FTagInputTips& InTips)
 		{
 			return InTips.IdentityName == IdentityName;
 		});
-		
+		bChanged |= Removed > 0;
 		if (Tip.Value.TipsTagQuery.IsEmpty() && Tip.Value.bAutoClear)
 		{
 			EmptyTips.Add(Tip.Key);
 		}
 	}
-
-	for (const auto Name : EmptyTips)
+	for (const FName Name : EmptyTips)
 	{
 		DisplayingInputTips.Remove(Name);
 	}
+	return bChanged || !EmptyTips.IsEmpty();
 }
 
 bool UInputTipsSubsystem::GetMappingKeyName(FName KeyName, FText& DisplayKeyName)
 {
-	if (!EnhancedInputSubsystem) return false;
-	
-	auto Mappings = EnhancedInputSubsystem->GetAllPlayerMappableActionKeyMappings();
-	const auto Index = FastQueryMap.Find(KeyName);
-	if (Index && Mappings.IsValidIndex(*Index) && Mappings[*Index].GetPlayerMappableKeySettings()
-		&& Mappings[*Index].GetPlayerMappableKeySettings()->Name == KeyName)
-	{
-		DisplayKeyName = Mappings[*Index].Key.GetDisplayName(false);
-		return true;
-	}
-
-	return false;
+	const FCachedMapping* Mapping = FindMapping(KeyName);
+	DisplayKeyName = Mapping ? Mapping->KeyLabel : FText::GetEmpty();
+	return Mapping != nullptr;
 }
 
-bool UInputTipsSubsystem::GetMappingDisplayName(FName KeyName, const UObject* TagsContainerObject, FText& DisplayName, bool& bShouldDisplay)
+bool UInputTipsSubsystem::GetMappingDisplayName(FName KeyName, const UObject* TagsContainerObject,
+	FText& DisplayName, bool& bShouldDisplay)
 {
-	if (!EnhancedInputSubsystem) return false;
-
-	auto Mappings = EnhancedInputSubsystem->GetAllPlayerMappableActionKeyMappings();
-	const auto Index = FastQueryMap.Find(KeyName);
-	if (Index && Mappings.IsValidIndex(*Index) && Mappings[*Index].GetPlayerMappableKeySettings()
-		&& Mappings[*Index].GetPlayerMappableKeySettings()->Name == KeyName)
-	{
-		// Use current runtime query.
-		if (QueryDisplayInputTips(KeyName, TagsContainerObject, DisplayName, bShouldDisplay))
-		{
-			return true;
-		}
-		
-		// Fallback to enhanced input mapping context display name.
-		DisplayName = Mappings[*Index].GetPlayerMappableKeySettings()->DisplayName;
-		bShouldDisplay = true;
-		return true;
-	}
-
-	return false;
+	FText UnusedKey;
+	return ResolveInputTip(KeyName, TagsContainerObject, UnusedKey, DisplayName, bShouldDisplay);
 }
 
-bool UInputTipsSubsystem::QueryDisplayInputTips(const FName KeyName, const UObject* TagsContainerObject, FText& DisplayInputTips, bool& bShouldDisplay)
+bool UInputTipsSubsystem::ResolveInputTip(FName KeyName, const UObject* TagsContainerObject,
+	FText& DisplayKeyName, FText& DisplayName, bool& bShouldDisplay) const
 {
-	for (const auto Mapping : DisplayingInputTips)
+	TRACE_CPUPROFILER_EVENT_SCOPE(InputTips_ResolveRow);
+	const FCachedMapping* Mapping = FindMapping(KeyName);
+	if (!Mapping)
 	{
-		if (Mapping.Key == KeyName)
-		{
-			return Mapping.Value.GetDisplayTips(TagsContainerObject, DisplayInputTips, bShouldDisplay);
-		}
+		DisplayKeyName = FText::GetEmpty();
+		DisplayName = FText::GetEmpty();
+		bShouldDisplay = false;
+		return false;
 	}
 
-	DisplayInputTips = FText();
-	return false;
+	DisplayKeyName = Mapping->KeyLabel;
+	DisplayName = Mapping->DefaultTip;
+	bShouldDisplay = true;
+	if (const FTagInputTipsArray* Rules = DisplayingInputTips.Find(KeyName))
+	{
+		Rules->GetDisplayTips(TagsContainerObject, DisplayName, bShouldDisplay);
+	}
+	return true;
+}
+
+bool UInputTipsSubsystem::QueryDisplayInputTips(FName KeyName, const UObject* TagsContainerObject,
+	FText& DisplayInputTips, bool& bShouldDisplay)
+{
+	DisplayInputTips = FText::GetEmpty();
+	bShouldDisplay = false;
+	const FTagInputTipsArray* Rules = DisplayingInputTips.Find(KeyName);
+	return Rules && Rules->GetDisplayTips(TagsContainerObject, DisplayInputTips, bShouldDisplay);
 }

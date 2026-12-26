@@ -7,12 +7,17 @@
 
 bool FTagInputTipsArray::GetDisplayTips(const UObject* TagAssetObject, FText& DisplayTips, bool& bDisplay) const
 {
+	if (TipsTagQuery.IsEmpty())
+	{
+		return false;
+	}
+
 	if (const auto Interface = Cast<IGameplayTagAssetInterface>(TagAssetObject))
 	{
-		for (const auto Itr : TipsTagQuery)
+		FGameplayTagContainer Container;
+		Interface->GetOwnedGameplayTags(Container);
+		for (const FTagInputTips& Itr : TipsTagQuery)
 		{
-			FGameplayTagContainer Container;
-			Interface->GetOwnedGameplayTags(Container);
 			if (Itr.Query.Matches(Container))
 			{
 				bDisplay = Itr.bDisplay;
